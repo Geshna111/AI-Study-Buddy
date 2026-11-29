@@ -51,18 +51,18 @@ answers.
 
 ## Features
 
-- 💬 **Multi-turn conversation** — the assistant remembers your earlier messages
+- **Multi-turn conversation** — the assistant remembers your earlier messages
   within a session, so follow-up questions make sense in context.
-- 🧠 **Four learning modes** — Explain, Quiz Me, Hint, and Evaluate (see below).
-- 🔄 **Persistent chat history** — history is kept in `st.session_state` for the
+- **Four learning modes** — Explain, Quiz Me, Hint, and Evaluate (see below).
+- **Persistent chat history** — history is kept in `st.session_state` for the
   duration of your browser session.
-- 🗑️ **Clear Chat** — reset the conversation at any time from the sidebar.
-- ⏳ **Loading indicator** — a spinner appears while the AI is generating a response.
-- 🛡️ **Input safeguards** — empty messages, excessively long inputs, and prompt
+- **Clear Chat** — reset the conversation at any time from the sidebar.
+- **Loading indicator** — a spinner appears while the AI is generating a response.
+- **Input safeguards** — empty messages, excessively long inputs, and prompt
   injection attempts are caught before reaching the API.
-- ❌ **Graceful error handling** — authentication, quota, network, and server errors
+- **Graceful error handling** — authentication, quota, network, and server errors
   display a clear, friendly message rather than a crash.
-- 🔒 **Secure API key handling** — the key is read from a local `.env` file and
+- **Secure API key handling** — the key is read from a local `.env` file and
   never logged, printed, or committed to version control.
 
 ---
@@ -225,7 +225,7 @@ your browser manually.
 Select a mode from the sidebar before starting a conversation. Switching mode clears
 the chat history to avoid context bleed between different learning strategies.
 
-### 📖 Explain
+### Explain
 *"I want to understand a concept."*
 
 The assistant explains topics clearly, starting with a simple summary and building
@@ -236,7 +236,7 @@ or revisiting something confusing.
 
 ---
 
-### 🧠 Quiz Me
+### Quiz Me
 *"Test my knowledge."*
 
 The assistant asks one question at a time and waits for your answer before
@@ -247,7 +247,7 @@ individually — affirming what you got right and explaining what needs work.
 
 ---
 
-### 💡 Hint
+### Hint
 *"I'm stuck — help me think, don't just give me the answer."*
 
 The assistant gives progressive hints rather than the answer directly. The first
@@ -258,7 +258,7 @@ problem-solving skills and deeper understanding.
 
 ---
 
-### ✅ Evaluate
+### Evaluate
 *"Check my work and give me feedback."*
 
 The assistant reads your answer or written work and provides structured feedback:
