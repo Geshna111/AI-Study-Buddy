@@ -1,5 +1,7 @@
 # 📚 AI Study Buddy
 
+Live Application: https://ai-study-buddy-geshna.streamlit.app/
+
 An AI-powered study assistant built with [Streamlit](https://streamlit.io/) and
 [Google Gemini](https://ai.google.dev/). It helps students understand concepts,
 practise their knowledge, work through problems step by step, and get constructive
