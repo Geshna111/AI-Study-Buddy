@@ -1,4 +1,4 @@
-# 📚 AI Study Buddy
+# AI Study Buddy
 
 ### Live Application: https://ai-study-buddy-geshna.streamlit.app/
 
