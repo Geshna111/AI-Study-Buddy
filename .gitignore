@@ -40,3 +40,12 @@ Thumbs.db
 
 # ─── Streamlit ──────────────────────────────────────────────────────────────
 .streamlit/secrets.toml
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environment
+venv/
+.venv/

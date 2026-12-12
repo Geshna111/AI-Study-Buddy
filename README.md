@@ -269,23 +269,51 @@ starts with strengths before addressing corrections.
 
 ## Testing
 
-The application was evaluated using 15 test cases covering all four learning modes and basic safeguards.
+AI Study Buddy uses two separate layers of testing: **automated unit tests** (fast, mocked, zero quota) and **manual integration tests** (live Streamlit + Gemini API).
 
-**Test results:**
-- Total test cases: 15
-- Passed: 14
-- Failed: 1 (TC-HN-03)
+### 1. Automated Unit Tests (Mocked)
 
-Testing included:
-- Explanation, quiz, hint, and answer-evaluation scenarios.
-- Off-topic prompt handling.
-- Instruction-override detection.
-- Manual testing of the live Streamlit application.
-- Code inspection to verify that blocked prompts are rejected before the Gemini API call.
+The automated test suite uses Python's built-in `unittest` and `unittest.mock` frameworks — no extra test packages are required.
 
-One issue was identified in Hint Mode (TC-HN-03): the chatbot initially retained the previous question's context instead of responding to a new topic. It recovered after clarification.
+**Run all automated tests (Windows PowerShell, with `venv` active):**
 
-Detailed test cases and observations are available in `tests/test_cases.md` and `tests/test_log.md`.
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+**What is tested:**
+- **Prompt templates (`tests/test_prompts.py`):** Verifies all four learning modes (`Explain`, `Quiz Me`, `Hint`, `Evaluate`), key instructions in each prompt, and `get_prompt()` fallback behaviour.
+- **Gemini service (`tests/test_gemini_service.py`):** Verifies missing-key detection, empty-message validation, conversation history trimming (`MAX_HISTORY_TURNS`), system instruction building, candidate fallback parsing, and error classification (`GeminiAuthError`, `GeminiQuotaError`, `GeminiNetworkError`, `GeminiResponseError`, `GeminiServiceError`).
+- **App safeguards (`tests/test_app_safeguards.py`):** Verifies `app.py` imports cleanly without running UI code, validates empty/over-length/override inputs in `_validate_input()`, and tests `_handle_send()` history persistence and error rollback.
+
+**What is mocked:**
+- `google.genai.Client` and API responses are replaced with `unittest.mock` fakes.
+- `config.GEMINI_API_KEY` and `config.GEMINI_MODEL` are patched in tests, so **no real API key, `.env` file, or internet connection is needed**, and **zero API quota is consumed**.
+- Streamlit UI calls (`st.chat_message`, `st.spinner`, `st.markdown`, `st.warning`, `st.error`) and `st.session_state` are mocked in app tests.
+
+### 2. GitHub Actions CI
+
+The workflow at `.github/workflows/tests.yml` runs automatically on every `push` and `pull_request`:
+1. Checks out the repository.
+2. Sets up Python `3.13` on `ubuntu-latest`.
+3. Installs dependencies from `requirements.txt`.
+4. Runs `python -m unittest discover -s tests -p "test_*.py" -v` and reports pass/fail status.
+
+### 3. Automated Tests vs. Real Gemini API Testing
+
+| Aspect | Automated Unit Tests | Manual Integration Tests (`tests/test_cases.md`) |
+|---|---|---|
+| **API Calls** | Mocked (`unittest.mock`) — no network or quota used | Real requests to `gemini-3.5-flash-lite` via `streamlit run app.py` |
+| **API Key Needed** | No | Yes (`.env` must contain a valid `GEMINI_API_KEY`) |
+| **What It Proves** | Code logic, prompt wiring, trimming, safeguards, error handling work deterministically | Live response quality, tone, factuality, multi-turn context retention, UI rendering |
+
+### 4. Manual Integration Test Status
+
+The 15 manual scenarios in `tests/test_cases.md` and their observed outcomes are logged separately in `tests/test_log.md` (`7 PASS`, `2 FAIL`, `6 NOT RUN` against `gemini-3.5-flash-lite`).
+
+To run manual tests yourself:
+1. Launch the app: `streamlit run app.py`
+2. Select the mode from `tests/test_cases.md`, enter the exact User Input, and record results in `tests/test_log.md`.
 
 ---
 
@@ -313,11 +341,19 @@ The assistant has no access to your textbooks, course notes, syllabuses, or any
 external documents. All responses come from the model's training data alone. It
 cannot answer questions about content specific to your course materials.
 
-### 5. Prompt-based safeguards are not foolproof
-The keyword-based prompt injection filter in `app.py` catches common override
-attempts, but it is not comprehensive. Determined or creative attempts may bypass
-it. The model-level system prompt provides a second layer of defence, but model
-compliance is not guaranteed.
+### 5. Prompt-injection safeguard limitations
+Input validation in `app.py` (`_validate_input()`) uses basic keyword-based
+checks (`_OVERRIDE_KEYWORDS`) alongside empty-input and length checks (`4,000`
+characters). While this blocks certain common instruction-override attempts before
+calling the API, it is **not** comprehensive protection against prompt injection:
+- Unfamiliar, rephrased, or cleverly worded attacks can bypass keyword matching
+  (and benign study prompts containing similar phrases may occasionally be
+  flagged).
+- System prompts in `prompts.py` guide model behaviour, but model compliance
+  against adversarial prompts is not guaranteed.
+- Consequently, the application is neither injection-proof nor fully secure, and
+  students should not treat it as a secure environment for confidential,
+  sensitive, or private information.
 
 ### 6. Conversation history limitations
 History is stored in browser session state only. It is lost when you close the

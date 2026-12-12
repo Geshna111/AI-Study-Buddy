@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import math
+import time
+
 import streamlit as st
 
 import config
@@ -23,6 +26,12 @@ from services.gemini_service import (
 
 MAX_INPUT_CHARS: int = 4000  # Hard cap on user message length
 
+PRIVACY_NOTICE: str = (
+    "🔒 **Privacy notice:** Your messages are sent to Google's Gemini API to generate replies, "
+    "and your chat history stays in this Streamlit session. Please do not enter passwords, "
+    "sensitive personal information, or confidential academic records."
+)
+
 MODE_DESCRIPTIONS: dict[str, str] = {
     "Explain": "📖 I'll explain concepts clearly with examples.",
     "Quiz Me": "🧠 I'll test your knowledge with questions.",
@@ -31,31 +40,36 @@ MODE_DESCRIPTIONS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Page configuration
-# ---------------------------------------------------------------------------
-
-st.set_page_config(
-    page_title=config.APP_TITLE,
-    page_icon=config.APP_ICON,
-    layout="centered",
-)
-
-# ---------------------------------------------------------------------------
 # Session-state initialisation
 # ---------------------------------------------------------------------------
 
 def _init_state() -> None:
     """Initialise all session-state keys on first load."""
-    if "history" not in st.session_state:
-        st.session_state.history: list[dict[str, str]] = []
+    if "histories" not in st.session_state:
+        st.session_state.histories: dict[str, list[dict[str, str]]] = {
+            mode: [] for mode in MODE_NAMES
+        }
+    else:
+        for mode in MODE_NAMES:
+            st.session_state.histories.setdefault(mode, [])
     if "mode" not in st.session_state:
         st.session_state.mode: str = MODE_NAMES[0]
     if "service" not in st.session_state:
         st.session_state.service: GeminiService | None = None
     if "service_error" not in st.session_state:
         st.session_state.service_error: str = ""
+    if "request_count" not in st.session_state:
+        st.session_state.request_count: int = 0
+    if "last_request_time" not in st.session_state:
+        st.session_state.last_request_time: float | None = None
 
-_init_state()
+
+def _get_active_history() -> list[dict[str, str]]:
+    """Return the conversation history list for the currently selected mode."""
+    if "histories" not in st.session_state:
+        st.session_state.histories = {mode: [] for mode in MODE_NAMES}
+    mode = getattr(st.session_state, "mode", MODE_NAMES[0])
+    return st.session_state.histories.setdefault(mode, [])
 
 # ---------------------------------------------------------------------------
 # GeminiService — initialise once and cache in session state
@@ -124,17 +138,65 @@ def _validate_input(text: str) -> str | None:
 
     return None  # valid
 
+
+def _check_usage_limits() -> str | None:
+    """
+    Enforce session-level request cap and cooldown between Gemini API calls.
+
+    Returns a user-facing warning message if blocked, or None if allowed.
+    """
+    used = getattr(st.session_state, "request_count", 0)
+    limit = config.MAX_SESSION_REQUESTS
+    if used >= limit:
+        return (
+            f"🚫 Session request limit reached ({used}/{limit} requests used). "
+            "Start a new session later to continue."
+        )
+
+    last_time = getattr(st.session_state, "last_request_time", None)
+    if last_time is not None:
+        elapsed = time.monotonic() - last_time
+        if elapsed < config.REQUEST_COOLDOWN_SECONDS:
+            wait_seconds = max(1, math.ceil(config.REQUEST_COOLDOWN_SECONDS - elapsed))
+            unit = "second" if wait_seconds == 1 else "seconds"
+            return (
+                f"⏳ Please wait {wait_seconds} {unit} before sending another request "
+                f"({config.REQUEST_COOLDOWN_SECONDS:g}-second cooldown)."
+            )
+
+    return None
+
+
+def _record_api_attempt() -> None:
+    """Record an attempted Gemini API call for session limit and cooldown tracking."""
+    st.session_state.request_count = getattr(st.session_state, "request_count", 0) + 1
+    st.session_state.last_request_time = time.monotonic()
+
+
+def _format_usage_counter() -> str:
+    """Build a concise session-only API usage status string."""
+    used = getattr(st.session_state, "request_count", 0)
+    limit = config.MAX_SESSION_REQUESTS
+    remaining = max(0, limit - used)
+    return (
+        f"📊 Session usage: **{used}/{limit}** requests used "
+        f"(**{remaining}** remaining) · {config.REQUEST_COOLDOWN_SECONDS:g}s cooldown"
+    )
+
 # ---------------------------------------------------------------------------
 # UI helpers
 # ---------------------------------------------------------------------------
 
 def _clear_chat() -> None:
-    """Reset conversation history and rerun the page."""
-    st.session_state.history = []
+    """Reset conversation history for the active learning mode."""
+    if "histories" not in st.session_state:
+        st.session_state.histories = {mode: [] for mode in MODE_NAMES}
+    mode = getattr(st.session_state, "mode", MODE_NAMES[0])
+    st.session_state.histories[mode] = []
 
 def _render_history() -> None:
-    """Render the full conversation history in the chat window."""
-    for turn in st.session_state.history:
+    """Render the active mode's conversation history in the chat window."""
+    for turn in _get_active_history():
         role = turn["role"]
         content = turn["content"]
         avatar = "🧑‍🎓" if role == "user" else "📚"
@@ -151,73 +213,99 @@ def _handle_send(user_input: str, service: GeminiService) -> None:
         st.warning(validation_error)
         return
 
+    usage_error = _check_usage_limits()
+    if usage_error:
+        st.warning(usage_error)
+        return
+
+    active_history = _get_active_history()
+
     # Display user message immediately.
     with st.chat_message("user", avatar="🧑‍🎓"):
         st.markdown(user_input.strip())
 
     # Append to history BEFORE the API call so it persists even on error.
-    st.session_state.history.append(
+    active_history.append(
         {"role": "user", "content": user_input.strip()}
     )
 
-    # Call the API with a loading spinner.
+    # Count every attempted API call (including failures) before invoking the SDK.
+    _record_api_attempt()
+
+    # Stream the API response progressively.
     with st.chat_message("assistant", avatar="📚"):
-        with st.spinner("Thinking …"):
-            try:
-                reply = service.generate_response(
+        try:
+            with st.spinner("Thinking …"):
+                stream = service.stream_response(
                     message=user_input.strip(),
-                    history=st.session_state.history[:-1],  # exclude latest user turn
+                    history=active_history[:-1],  # exclude latest user turn
                     learning_mode=st.session_state.mode,
                     system_instruction=get_prompt(st.session_state.mode),
                 )
-            except GeminiAuthError:
-                st.error(
-                    "🔑 **Authentication error** — your API key is missing or invalid. "
-                    "Check `GEMINI_API_KEY` in your `.env` file."
+                raw_reply = st.write_stream(stream)
+            reply = (
+                raw_reply.strip()
+                if isinstance(raw_reply, str)
+                else "".join(str(part) for part in (raw_reply or [])).strip()
+            )
+            if not reply:
+                raise GeminiResponseError(
+                    "The model returned an empty response. "
+                    "Please try rephrasing your question."
                 )
-                # Remove the user turn we just appended to avoid a dangling entry.
-                st.session_state.history.pop()
-                return
-            except GeminiQuotaError:
-                st.error(
-                    "⏳ **Quota exceeded** — you've hit the API rate limit. "
-                    "Please wait a moment and try again."
-                )
-                st.session_state.history.pop()
-                return
-            except GeminiNetworkError:
-                st.error(
-                    "🌐 **Network error** — couldn't reach the Gemini API. "
-                    "Check your internet connection and try again."
-                )
-                st.session_state.history.pop()
-                return
-            except GeminiResponseError as exc:
-                st.error(f"⚠️ **Empty response** — {exc}")
-                st.session_state.history.pop()
-                return
-            except GeminiServiceError as exc:
-                st.error(f"❌ **API error** — {exc}")
-                st.session_state.history.pop()
-                return
-            except Exception as exc:
-                st.error(
-                    f"❌ **Unexpected error** — {type(exc).__name__}. "
-                    "Please try again."
-                )
-                st.session_state.history.pop()
-                return
+        except GeminiAuthError:
+            st.error(
+                "🔑 **Authentication error** — your API key is missing or invalid. "
+                "Check `GEMINI_API_KEY` in your `.env` file."
+            )
+            # Remove the user turn we just appended to avoid a dangling entry.
+            active_history.pop()
+            return
+        except GeminiQuotaError:
+            st.error(
+                "⏳ **Quota exceeded** — you've hit the API rate limit. "
+                "Please wait a moment and try again."
+            )
+            active_history.pop()
+            return
+        except GeminiNetworkError:
+            st.error(
+                "🌐 **Network error** — couldn't reach the Gemini API. "
+                "Check your internet connection and try again."
+            )
+            active_history.pop()
+            return
+        except GeminiResponseError as exc:
+            st.error(f"⚠️ **Empty response** — {exc}")
+            active_history.pop()
+            return
+        except GeminiServiceError as exc:
+            st.error(f"❌ **API error** — {exc}")
+            active_history.pop()
+            return
+        except Exception as exc:
+            st.error(
+                f"❌ **Unexpected error** — {type(exc).__name__}. "
+                "Please try again."
+            )
+            active_history.pop()
+            return
 
-        st.markdown(reply)
-
-    # Persist the model reply.
-    st.session_state.history.append({"role": "model", "content": reply})
+    # Persist the complete model reply after streaming finishes.
+    active_history.append({"role": "model", "content": reply})
 
 # ---------------------------------------------------------------------------
 # Main layout
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    st.set_page_config(
+        page_title=config.APP_TITLE,
+        page_icon=config.APP_ICON,
+        layout="centered",
+    )
+    _init_state()
+
     # ---- Header ----
     st.title(f"{config.APP_ICON} {config.APP_TITLE}")
     st.caption("Your personal AI-powered study assistant, powered by Google Gemini.")
@@ -243,10 +331,9 @@ def main() -> None:
             help="Choose how the AI responds to you.",
         )
 
-        # Switching mode clears history to avoid context bleed.
+        # Switching mode preserves each mode's independent conversation history.
         if selected_mode != st.session_state.mode:
             st.session_state.mode = selected_mode
-            st.session_state.history = []
 
         st.info(MODE_DESCRIPTIONS.get(selected_mode, ""))
 
@@ -265,8 +352,8 @@ def main() -> None:
         # service_error was already set; the banner above handled display.
         st.stop()
 
-    # ---- Welcome message (first load only) ----
-    if not st.session_state.history:
+    # ---- Welcome message (first load or empty active mode history) ----
+    if not _get_active_history():
         with st.chat_message("assistant", avatar="📚"):
             welcome_map = {
                 "Explain": (
@@ -291,7 +378,10 @@ def main() -> None:
     # ---- Conversation history ----
     _render_history()
 
-    # ---- Chat input ----
+    # ---- Usage counter, privacy notice & chat input ----
+    usage_placeholder = st.empty()
+    usage_placeholder.caption(_format_usage_counter())
+    st.caption(PRIVACY_NOTICE)
     user_input = st.chat_input(
         placeholder="Type your question or answer here …",
         max_chars=MAX_INPUT_CHARS,
@@ -299,14 +389,11 @@ def main() -> None:
 
     if user_input:
         _handle_send(user_input, service)
+        usage_placeholder.caption(_format_usage_counter())
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    main()
-else:
-    # Streamlit runs the module as a script, not via __main__, so call main()
-    # unconditionally at module level too.
     main()

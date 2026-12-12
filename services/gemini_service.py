@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import time
+from typing import Iterator, Optional
 
 # google-genai SDK — installed via: pip install google-genai
 try:
@@ -46,6 +47,14 @@ class GeminiNetworkError(GeminiServiceError):
 
 class GeminiResponseError(GeminiServiceError):
     """Raised when the API returns an empty or unusable response."""
+
+
+# ---------------------------------------------------------------------------
+# Retry configuration
+# ---------------------------------------------------------------------------
+
+MAX_RETRY_ATTEMPTS: int = 3
+RETRY_BASE_DELAY_SECONDS: float = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -158,25 +167,154 @@ class GeminiService:
         # --- Convert history to SDK Content objects --------------------------
         contents = self._build_contents(history or [], message)
 
-        # --- Call the Gemini API ---------------------------------------------
-        try:
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=contents,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=effective_system,
-                    # Safety thresholds use SDK defaults; adjust here if needed.
-                ),
-            )
-        except Exception as exc:
-            raise self._classify_error(exc) from exc
+        # --- Call the Gemini API with bounded retries -------------------------
+        response = self._call_with_retry(effective_system, contents)
 
         # --- Extract and validate the text response --------------------------
         return self._extract_text(response)
 
+    def stream_response(
+        self,
+        message: str,
+        history: Optional[list[dict[str, str]]] = None,
+        learning_mode: str = "General",
+        system_instruction: Optional[str] = None,
+    ) -> Iterator[str]:
+        """
+        Stream the model's reply chunks from Gemini with bounded retries.
+
+        Retries up to ``MAX_RETRY_ATTEMPTS`` on temporary network or 5xx
+        server errors before any text has been emitted.
+        """
+        if not message or not message.strip():
+            raise ValueError("Message cannot be empty.")
+
+        effective_system = self._build_system_instruction(
+            system_instruction, learning_mode
+        )
+        contents = self._build_contents(history or [], message)
+        return self._stream_chunks(effective_system, contents)
+
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _call_with_retry(
+        self,
+        effective_system: str,
+        contents: list[genai_types.Content],
+    ) -> object:
+        """Invoke generate_content with exponential-backoff retry on transient failures."""
+        config_obj = genai_types.GenerateContentConfig(
+            system_instruction=effective_system,
+        )
+        for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
+            try:
+                return self._client.models.generate_content(
+                    model=self._model,
+                    contents=contents,
+                    config=config_obj,
+                )
+            except Exception as exc:
+                classified = self._classify_error(exc)
+                if (
+                    attempt < MAX_RETRY_ATTEMPTS
+                    and self._is_retryable_error(exc, classified)
+                ):
+                    time.sleep(self._backoff_delay(attempt))
+                    continue
+                raise classified from exc
+
+        raise GeminiServiceError("Request failed after maximum retry attempts.")
+
+    def _stream_chunks(
+        self,
+        effective_system: str,
+        contents: list[genai_types.Content],
+    ) -> Iterator[str]:
+        """Yield non-empty text chunks from generate_content_stream with retries."""
+        config_obj = genai_types.GenerateContentConfig(
+            system_instruction=effective_system,
+        )
+        for attempt in range(1, MAX_RETRY_ATTEMPTS + 1):
+            yielded_any = False
+            has_non_whitespace = False
+            try:
+                stream = self._client.models.generate_content_stream(
+                    model=self._model,
+                    contents=contents,
+                    config=config_obj,
+                )
+                for chunk in stream:
+                    chunk_text = self._extract_chunk_text(chunk)
+                    if chunk_text:
+                        yielded_any = True
+                        if chunk_text.strip():
+                            has_non_whitespace = True
+                        yield chunk_text
+
+                if not has_non_whitespace:
+                    raise GeminiResponseError(
+                        "The model returned an empty response. "
+                        "This can happen when content is blocked by safety filters. "
+                        "Please try rephrasing your question."
+                    )
+                return
+            except GeminiResponseError:
+                raise
+            except Exception as exc:
+                classified = self._classify_error(exc)
+                if (
+                    not yielded_any
+                    and attempt < MAX_RETRY_ATTEMPTS
+                    and self._is_retryable_error(exc, classified)
+                ):
+                    time.sleep(self._backoff_delay(attempt))
+                    continue
+                raise classified from exc
+
+    @staticmethod
+    def _backoff_delay(attempt: int) -> float:
+        """Return exponential backoff delay in seconds for 1-based attempt number."""
+        return RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+
+    @staticmethod
+    def _is_retryable_error(
+        raw_exc: Exception,
+        classified: GeminiServiceError,
+    ) -> bool:
+        """
+        Return True only for temporary network errors and 5xx server-side errors.
+
+        Authentication, quota/rate-limit, and non-5xx client errors are never retried.
+        """
+        if isinstance(classified, (GeminiAuthError, GeminiQuotaError, GeminiResponseError)):
+            return False
+        if isinstance(classified, GeminiNetworkError):
+            return True
+
+        for attr in ("code", "status_code"):
+            status = getattr(raw_exc, attr, None)
+            if isinstance(status, int) and 500 <= status < 600:
+                return True
+
+        exc_name = type(raw_exc).__name__.lower()
+        msg = str(raw_exc).lower()
+        return exc_name == "servererror" or any(
+            marker in msg
+            for marker in (
+                "servererror",
+                "server error",
+                "internal error",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
+                "500",
+                "502",
+                "503",
+                "504",
+            )
+        )
 
     def _build_system_instruction(
         self,
@@ -307,6 +445,28 @@ class GeminiService:
             "This can happen when content is blocked by safety filters. "
             "Please try rephrasing your question."
         )
+
+    @staticmethod
+    def _extract_chunk_text(chunk: object) -> str:
+        """Extract raw text from a streaming chunk without stripping spacing."""
+        try:
+            text = chunk.text  # type: ignore[attr-defined]
+            if isinstance(text, str) and text:
+                return text
+        except (AttributeError, ValueError):
+            pass
+
+        pieces: list[str] = []
+        try:
+            for candidate in chunk.candidates:  # type: ignore[attr-defined]
+                for part in candidate.content.parts:
+                    part_text = getattr(part, "text", None)
+                    if isinstance(part_text, str) and part_text:
+                        pieces.append(part_text)
+        except (AttributeError, TypeError):
+            pass
+
+        return "".join(pieces)
 
     @staticmethod
     def _classify_error(exc: Exception) -> GeminiServiceError:

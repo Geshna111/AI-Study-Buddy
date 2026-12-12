@@ -35,3 +35,13 @@ APP_ICON: str = "📚"
 # Maximum number of previous conversation turns to send to the API.
 # Keeping this bounded avoids excessive token usage.
 MAX_HISTORY_TURNS: int = int(os.getenv("MAX_HISTORY_TURNS", "20"))
+
+# ---------------------------------------------------------------------------
+# Session-level API usage controls
+# ---------------------------------------------------------------------------
+
+# Maximum Gemini API requests allowed per individual Streamlit session.
+MAX_SESSION_REQUESTS: int = int(os.getenv("MAX_SESSION_REQUESTS", "30"))
+
+# Minimum cooldown (in seconds) between consecutive API requests in a session.
+REQUEST_COOLDOWN_SECONDS: float = float(os.getenv("REQUEST_COOLDOWN_SECONDS", "3"))
